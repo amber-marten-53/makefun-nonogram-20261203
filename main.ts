@@ -36,6 +36,27 @@ export class Line {
     this.mass = new Float64Array(length + 1);
     this.probability = new Float64Array(length);
     this.support = new Int8Array(length);
+    this.cache = new Map();
+  }
+
+  evaluate(grid) {
+    let key = '', bits = 0;
+    for (let p = 0, g = this.offset; p < this.n; p++, g += this.stride) {
+      bits |= (grid[g] + 1) << (2 * (p % 8));
+      if (p % 8 === 7 || p === this.n - 1) { key += String.fromCharCode(bits); bits = 0; }
+    }
+    this.lastCost = this.n;
+    const old = this.cache.get(key);
+    if (old) return old;
+    const ways = this.analyze(grid);
+    const changes = [];
+    if (ways) for (let p = 0, g = this.offset; p < this.n; p++, g += this.stride)
+      if (grid[g] === 0 && this.support[p]) changes.push(p, this.support[p]);
+    const entry = { ways, changes: Int8Array.from(changes) };
+    if (this.cache.size >= 1024) this.cache.clear();
+    this.cache.set(key, entry);
+    this.lastCost += (this.clue.length + 1) * (this.n + 1);
+    return entry;
   }
 
   // State (j,p): j complete runs, with their separating blanks, before p.
@@ -106,28 +127,34 @@ export class Line {
   }
 }
 
-export function solve(puzzle, budget = 12000000) {
+export const SET_WORK_BUDGET = 300000000;
+export const MAX_PUZZLE_WORK = 80000000;
+export const puzzleBudget = (remaining, count) => Math.max(0, Math.min(MAX_PUZZLE_WORK, Math.floor(remaining / count)));
+
+export function solve(puzzle, budget = MAX_PUZZLE_WORK) {
   const { width: w, height: h, clues } = puzzle;
   const lines = clues.map((c, i) => i < h ? new Line(w, c, i * w, 1) : new Line(h, c, i - h, w));
   const count = lines.length;
-  let work = 0, nodes = 0, exhausted = false;
+  let work = 0, nodes = 0, probes = 0, exhausted = false;
   let best = new Int8Array(w * h), bestKnown = 0;
+  const copy = s => ({ grid: s.grid.slice(), ways: s.ways.slice(), known: s.known });
 
-  function propagate(grid, ways, initial) {
+  function propagate(state, initial) {
+    const { grid, ways } = state;
     const queue = initial.slice(), pending = new Uint8Array(count);
     for (const i of queue) pending[i] = 1;
     for (let head = 0; head < queue.length; head++) {
       const i = queue[head], line = lines[i];
       pending[i] = 0;
-      work += (line.clue.length + 1) * (line.n + 1);
+      const result = line.evaluate(grid);
+      work += line.lastCost;
       if (work > budget) { exhausted = true; return -1; }
-      const total = line.analyze(grid);
-      if (total === 0) return 0;
-      ways[i] = total;
-      for (let p = 0, g = line.offset; p < line.n; p++, g += line.stride) {
-        const v = line.support[p];
-        if (v === 0 || grid[g] !== 0) continue;
-        grid[g] = v;
+      if (result.ways === 0) return 0;
+      ways[i] = result.ways;
+      for (let t = 0; t < result.changes.length; t += 2) {
+        const p = result.changes[t], g = line.offset + p * line.stride, v = result.changes[t + 1];
+        if (grid[g]) { if (grid[g] !== v) return 0; else continue; }
+        grid[g] = v; state.known++;
         const cross = i < h ? h + p : p;
         if (!pending[cross]) { pending[cross] = 1; queue.push(cross); }
       }
@@ -135,43 +162,83 @@ export function solve(puzzle, budget = 12000000) {
     return 1;
   }
 
-  function search(grid, ways, dirty) {
+  function search(state, dirty, depth) {
     nodes++;
-    if (propagate(grid, ways, dirty) !== 1) return null;
-    let known = 0, selected = -1, fewest = Infinity;
-    for (const v of grid) if (v) known++;
-    if (known > bestKnown) { bestKnown = known; best = grid.slice(); }
-    if (known === grid.length) return grid;
-    for (let i = 0; i < count; i++) {
-      if (ways[i] < 2 || ways[i] >= fewest) continue;
-      const line = lines[i];
-      for (let p = 0, g = line.offset; p < line.n; p++, g += line.stride) {
-        if (grid[g] === 0) { selected = i; fewest = ways[i]; break; }
+    if (propagate(state, dirty) !== 1) return null;
+    for (;;) {
+      const { grid, ways, known } = state;
+      if (known > bestKnown) { bestKnown = known; best = grid.slice(); }
+      if (known === grid.length) return grid;
+      work += grid.length;
+      if (work > budget) { exhausted = true; return null; }
+      const unknown = new Int16Array(count);
+      for (let g = 0; g < grid.length; g++) if (!grid[g]) { unknown[Math.floor(g / w)]++; unknown[h + g % w]++; }
+      const candidates = [];
+      for (let g = 0; g < grid.length; g++) {
+        if (grid[g]) continue;
+        const y = Math.floor(g / w), x = g % w;
+        const er = Math.log2(ways[y]) / unknown[y], ec = Math.log2(ways[h + x]) / unknown[h + x];
+        const adjacent = (x === 0 || grid[g - 1] ? 1 : 0) + (x === w - 1 || grid[g + 1] ? 1 : 0)
+          + (y === 0 || grid[g - w] ? 1 : 0) + (y === h - 1 || grid[g + w] ? 1 : 0);
+        candidates.push({ g, priority: er + ec - adjacent * 0.04 });
       }
+      candidates.sort((a, b) => a.priority - b.priority || a.g - b.g);
+      let branches = null, quality = -1, forced = false;
+      const limit = Math.min(candidates.length, depth < 4 ? 96 : 32);
+      for (let t = 0; t < limit; t++) {
+        const g = candidates[t].g, row = Math.floor(g / w), col = h + g % w;
+        const children = [], gain = [];
+        for (const value of [1, -1]) {
+          const child = copy(state); child.grid[g] = value; child.known++;
+          probes++;
+          const status = propagate(child, [row, col]);
+          if (exhausted) return null;
+          if (status === 0) {
+            if (children.length) state = children[0];
+            else {
+              state = copy(state); state.grid[g] = -value; state.known++;
+              if (propagate(state, [row, col]) !== 1) return null;
+            }
+            forced = true; break;
+          }
+          if (child.known === grid.length) return child.grid;
+          children.push(child); gain.push(child.known - known);
+        }
+        if (forced) break;
+        // Both values cover all completions: consequences shared by them are certain.
+        if (gain[0] > 1 && gain[1] > 1) {
+          work += grid.length;
+          if (work > budget) { exhausted = true; return null; }
+          const dirty = new Set();
+          for (let c = 0; c < grid.length; c++) {
+            const v = children[0].grid[c];
+            if (!grid[c] && v && v === children[1].grid[c]) {
+              grid[c] = v; state.known++;
+              dirty.add(Math.floor(c / w)); dirty.add(h + c % w);
+            }
+          }
+          if (dirty.size) {
+            if (propagate(state, [...dirty]) !== 1) return null;
+            forced = true; break;
+          }
+        }
+        const q = (gain[0] + 1) * (gain[1] + 1);
+        if (q > quality) {
+          quality = q;
+          branches = gain[0] >= gain[1] ? children : children.reverse();
+        }
+      }
+      if (forced) continue;
+      for (const child of branches) {
+        const answer = search(child, [], depth + 1);
+        if (answer) return answer;
+        if (exhausted) return null;
+      }
+      return null;
     }
-    if (selected < 0) throw new Error('Unresolved line without alternatives');
-    const line = lines[selected];
-    work += (line.clue.length + 1) * (line.n + 1);
-    line.analyze(grid, true);
-    let cell = -1, preferred = 1, quality = -Infinity;
-    for (let p = 0, g = line.offset; p < line.n; p++, g += line.stride) {
-      if (grid[g]) continue;
-      const cross = selected < h ? h + p : p;
-      const probability = line.probability[p];
-      const q = (0.1 + probability * (1 - probability)) / (1 + Math.log2(ways[cross]));
-      if (q > quality) { quality = q; cell = g; preferred = probability >= 0.5 ? 1 : -1; }
-    }
-    const row = Math.floor(cell / w), col = h + cell % w;
-    for (const value of [preferred, -preferred]) {
-      const child = grid.slice(); child[cell] = value;
-      const answer = search(child, ways.slice(), [row, col]);
-      if (answer) return answer;
-      if (exhausted) return null;
-    }
-    return null;
   }
-  const answer = search(new Int8Array(w * h), new Float64Array(count), lines.map((_, i) => i));
-  return { grid: answer ?? best, solved: answer !== null, work, nodes, exhausted, known: bestKnown };
+  const answer = search({ grid: new Int8Array(w * h), ways: new Float64Array(count), known: 0 }, lines.map((_, i) => i), 0);
+  return { grid: answer ?? best, solved: answer !== null, work, nodes, probes, exhausted, known: answer ? w * h : bestKnown };
 }
 
 export function formatGrid(grid, width, height) {
@@ -186,10 +253,14 @@ export function formatGrid(grid, width, height) {
 
 function main() {
   // Fixed sandbox paths; local tests pass explicit directories as arguments.
-  const input = process.argv[2] ?? '/input', output = process.argv[3] ?? '/output';
-  for (const id of readdirSync(input).sort()) {
-    const p = parsePuzzle(readFileSync(join(input, id, 'puzzle.txt'), 'utf8'));
-    const result = solve(p);
+  const input = process.argv[2] ?? process.env.MAKEFUN_INPUT_DIR ?? '/input';
+  const output = process.argv[3] ?? process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+  const ids = readdirSync(input).sort();
+  let remaining = SET_WORK_BUDGET;
+  for (let i = 0; i < ids.length; i++) {
+    const id = ids[i], p = parsePuzzle(readFileSync(join(input, id, 'puzzle.txt'), 'utf8'));
+    const result = solve(p, puzzleBudget(remaining, ids.length - i));
+    remaining -= result.work;
     mkdirSync(join(output, id), { recursive: true });
     writeFileSync(join(output, id, 'solution.txt'), formatGrid(result.grid, p.width, p.height));
     console.error(JSON.stringify({ id, solved: result.solved, work: result.work, nodes: result.nodes, known: result.known }));

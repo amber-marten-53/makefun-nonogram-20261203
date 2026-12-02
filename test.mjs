@@ -3,7 +3,7 @@ import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { performance } from 'node:perf_hooks';
-import { Line, parsePuzzle, solve, formatGrid } from './main.ts';
+import { Line, parsePuzzle, solve, formatGrid, SET_WORK_BUDGET, puzzleBudget } from './main.ts';
 
 function clue(a) {
   const runs = [];
@@ -38,6 +38,9 @@ if (process.argv[2] === '--unit') {
         const legal = patterns.filter(b => a.every((cell, i) => cell === 0 || cell === b[i]));
         const ways = line.analyze(a, true);
         assert.equal(ways, legal.length);
+        const cached = line.evaluate(a);
+        assert.equal(cached.ways, ways);
+        assert.equal(line.evaluate(a).ways, ways);
         if (ways) {
           for (let i = 0; i < n; i++) {
             const filled = legal.filter(b => b[i] === 1).length;
@@ -59,6 +62,8 @@ if (process.argv[2] === '--unit') {
     const text = [`${w} ${h}`, ...rows.map(c => c.join(' ') || '0'), ...cols.map(c => c.join(' ') || '0')].join('\n');
     const p = parsePuzzle(text), r = solve(p);
     assert.ok(r.solved, `small grid ${i}`); matches(r.grid, p);
+    const stopped = solve(p, 0);
+    assert.equal(formatGrid(stopped.grid, w, h), formatGrid(solve(p, 0).grid, w, h));
   }
   for (const c of [[], [70], Array(35).fill(1), [1, 68]]) {
     const l = new Line(70, c, 0, 1);
@@ -68,12 +73,15 @@ if (process.argv[2] === '--unit') {
 } else {
   const kit = resolve(process.argv[2]), out = resolve(process.argv[3]);
   const { points } = await import(pathToFileURL(join(kit, 'program/scorer/checker/check.mjs')).href);
-  const budget = process.argv[4] ? Number(process.argv[4]) : undefined;
-  const records = [];
+  const budget = process.argv[4] && process.argv[4] !== 'auto' ? Number(process.argv[4]) : undefined;
+  const input = process.argv[5] ? resolve(process.argv[5]) : join(kit, 'practice/input');
+  const records = [], ids = readdirSync(input).sort();
+  let remaining = SET_WORK_BUDGET;
   const start = performance.now();
-  for (const id of readdirSync(join(kit, 'practice/input')).sort()) {
-    const text = readFileSync(join(kit, 'practice/input', id, 'puzzle.txt'), 'utf8');
-    const p = parsePuzzle(text), t = performance.now(), r = solve(p, budget);
+  for (let i = 0; i < ids.length; i++) {
+    const id = ids[i], text = readFileSync(join(input, id, 'puzzle.txt'), 'utf8');
+    const p = parsePuzzle(text), t = performance.now(), r = solve(p, budget ?? puzzleBudget(remaining, ids.length - i));
+    remaining -= r.work;
     const ms = performance.now() - t, output = formatGrid(r.grid, p.width, p.height);
     const check = points({ 'puzzle.txt': text }, { width: p.width, height: p.height }, { 'solution.txt': output });
     if (r.solved) { assert.equal(check.points, 1000); matches(r.grid, p); }
