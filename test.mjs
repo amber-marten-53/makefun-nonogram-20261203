@@ -47,6 +47,21 @@ if (process.argv[2] === '--unit') {
             assert.equal(line.support[i], filled === 0 ? -1 : filled === ways ? 1 : 0);
             assert.ok(Math.abs(line.probability[i] - filled / ways) < 1e-10);
           }
+          const incoming = Float64Array.from({ length: n }, (_, i) => 0.1 + 0.8 * (i + 1) / (n + 1));
+          const outgoing = new Float64Array(n); outgoing.fill(0.5);
+          assert.ok(Number.isFinite(line.message(a, incoming, outgoing, 0)));
+          for (let i = 0; i < n; i++) if (!a[i]) {
+            let black = 0, total = 0;
+            for (const pattern of legal) {
+              let weight = 1;
+              for (let j = 0; j < n; j++) if (j !== i && !a[j])
+                weight *= pattern[j] === 1 ? incoming[j] : 1 - incoming[j];
+              total += weight; if (pattern[i] === 1) black += weight;
+            }
+            const expected = Math.max(0.001, Math.min(0.999, black / total));
+            assert.ok(Math.abs(outgoing[i] - expected) < 1e-9, `weighted line n=${n} cell=${i}`);
+          }
+          assert.equal(line.evaluate(a).ways, ways);
         }
         cases++;
       }
@@ -68,8 +83,24 @@ if (process.argv[2] === '--unit') {
   for (const c of [[], [70], Array(35).fill(1), [1, 68]]) {
     const l = new Line(70, c, 0, 1);
     assert.ok(l.analyze(new Int8Array(70), true) > 0);
+    const incoming = Float64Array.from({ length: 70 }, (_, i) => i % 2 ? 0.001 : 0.999);
+    const outgoing = new Float64Array(70); outgoing.fill(0.5);
+    assert.ok(Number.isFinite(l.message(new Int8Array(70), incoming, outgoing, 0.5)));
+    assert.ok(outgoing.every(p => Number.isFinite(p) && p >= 0.001 && p <= 0.999));
   }
-  console.log(JSON.stringify({ exhaustiveLineCases: cases, generatedSmallPuzzles: 300, boundaryLength: 70, status: 'pass' }));
+  const contiguous = new Line(6, [2, 1], 0, 1), strided = new Line(6, [2, 1], 1, 2);
+  const input = Float64Array.from([0.1, 0.7, 0.2, 0.8, 0.4, 0.9]), padded = new Float64Array(14);
+  for (let i = 0; i < 6; i++) padded[1 + 2 * i] = input[i];
+  const plainOut = new Float64Array(6), paddedOut = new Float64Array(14);
+  contiguous.message(new Int8Array(6), input, plainOut, 0);
+  strided.message(new Int8Array(14), padded, paddedOut, 0);
+  for (let i = 0; i < 6; i++) assert.ok(Math.abs(plainOut[i] - paddedOut[1 + 2 * i]) < 1e-12);
+  const large = { width: 60, height: 50, clues: Array.from({ length: 110 }, (_, i) => i < 20 || (i >= 50 && i < 70) ? [1] : []) };
+  const largeResult = solve(large, 20000000);
+  assert.ok(largeResult.solved); matches(largeResult.grid, large);
+  assert.ok(largeResult.iterations > 0 && largeResult.probes > 0);
+  assert.deepEqual(solve(large, 0), solve(large, 0));
+  console.log(JSON.stringify({ exhaustiveLineCases: cases, weightedLineCases: cases, generatedSmallPuzzles: 300, largeHybridPuzzle: true, boundaryLength: 70, status: 'pass' }));
 } else {
   const kit = resolve(process.argv[2]), out = resolve(process.argv[3]);
   const { points } = await import(pathToFileURL(join(kit, 'program/scorer/checker/check.mjs')).href);
